@@ -1,0 +1,62 @@
+name: F1-App bauen
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Signatur-Schlüssel entschlüsseln
+        env:
+          F1_KEY: ${{ secrets.F1_KEY }}
+        run: |
+          if [ -z "$F1_KEY" ]; then
+            echo "::error::Secret F1_KEY fehlt (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in app/signing.enc -out "$RUNNER_TEMP/f1.keystore" -pass env:F1_KEY
+          echo "F1_KEYSTORE_FILE=$RUNNER_TEMP/f1.keystore" >> "$GITHUB_ENV"
+
+      - name: Testen und APK bauen
+        env:
+          F1_KEYSTORE_PASSWORD: alltag123
+          F1_KEY_ALIAS: alltag
+          F1_KEY_PASSWORD: alltag123
+        run: |
+          set -o pipefail
+          gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Fehler anzeigen
+        if: failure()
+        run: |
+          grep -E "^e: |FAILED|Exception|Caused by|What went wrong" -A3 build.log | head -100 || true
+          for f in app/build/test-results/testDebugUnitTest/*.xml; do
+            grep -l "<failure" "$f" >/dev/null 2>&1 && sed -n '/<failure/,/<\/failure>/p' "$f" | head -60
+          done || true
+
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk F1.apk
+          printf '%s\n' "**F1-App** – Countdown, Kalender, Ergebnisse, WM-Stand, Live-Timing, News und Widget." "" "Auf dem Handy **F1.apk** antippen und installieren." > notes.md
+          gh release create "v1.0.${{ github.run_number }}" F1.apk --title "F1 1.0.${{ github.run_number }}" --notes-file notes.md --latest
+          # nur die letzten 3 Versionen behalten
+          gh release list --limit 50 --json tagName -q '.[3:][].tagName' | while read -r t; do gh release delete "$t" --yes --cleanup-tag || true; done
