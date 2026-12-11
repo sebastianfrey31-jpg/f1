@@ -12,6 +12,9 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.compose
@@ -78,6 +81,11 @@ class ScreenshotTest {
         File(dir, "f1-$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
     }
 
+    private fun clickText(text: String) {
+        rule.onAllNodesWithText(text).onFirst().performClick()
+        rule.waitForIdle()
+    }
+
     private fun clickDesc(desc: String) {
         rule.onAllNodesWithContentDescription(desc).onFirst().performClick()
         rule.waitForIdle()
@@ -132,6 +140,14 @@ class ScreenshotTest {
 
         clickDesc("Start")
         clickDesc("Einstellungen"); shot("8-einstellungen")
+        rule.onRoot().performTouchInput { swipeUp() }; rule.waitForIdle(); shot("8b-einstellungen-unten")
+        rule.onRoot().performTouchInput { swipeUp() }; rule.waitForIdle()
+        clickText("Hell"); shot("8c-hell")
+        rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle()
+        shot("8d-start-hell")
+        clickDesc("Kalender"); shot("8e-kalender-hell")
+        store.updateSettings { it.copy(theme = "dark") }; rule.waitForIdle()
+        clickDesc("Start")
         rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.waitForIdle()
 
@@ -141,5 +157,6 @@ class ScreenshotTest {
         F1Widget.preview = LiveHub.view.value
         widgetShot("9-widget-live", 150, 300)
         F1Widget.preview = null
+
     }
 }

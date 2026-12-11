@@ -24,7 +24,7 @@ class F1App : Application() {
     }
 }
 
-/** Alle 15 Minuten: Kalender/WM aktuell halten und das Widget (Countdown) auffrischen. */
+/** Alle 15 Minuten: Kalender/WM aktuell halten und das Widget auffrischen. */
 class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val store = F1Store.get(applicationContext)

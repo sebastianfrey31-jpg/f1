@@ -24,6 +24,12 @@ data class F1Settings(
     /** Live-Ticker automatisch zum Session-Start einschalten. */
     val autoLive: Boolean = true,
     val notificationAsked: Boolean = false,
+    /** Design: system, dark, light */
+    val theme: String = "dark",
+    /** Prognosen für Spiele anzeigen. */
+    val predictions: Boolean = true,
+    /** F1-Live-Stand dauerhaft in der Benachrichtigungsleiste (sonst unauffällig, Widget läuft trotzdem). */
+    val f1LiveBar: Boolean = false,
 )
 
 object Net {
@@ -33,8 +39,11 @@ object Net {
         .build()
 
     fun get(url: String): String {
+        // Jolpica steht hinter einer Bot-Sperre, die vorgetäuschte Browser blockt – dort ehrlich als App melden
+        val ua = if ("jolpi.ca" in url || "espn.com" in url) "F1-App/2.0 (Android; +https://github.com/sebastianfrey31-jpg/F1-Fu-ball)"
+        else "Mozilla/5.0 (Linux; Android 14) F1-App"
         val req = Request.Builder().url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) F1-App")
+            .header("User-Agent", ua)
             .header("Accept-Language", "de-DE,de;q=0.9,en;q=0.8")
             .build()
         http.newCall(req).execute().use { r ->
@@ -51,6 +60,9 @@ class F1Store private constructor(context: Context) {
     private val mutex = Mutex()
 
     private val _season = MutableStateFlow(loadSeason())
+    private val _seasonError = MutableStateFlow<String?>(null)
+    /** Letzter Fehler beim Laden des F1-Kalenders (null = ok). */
+    val seasonError: StateFlow<String?> = _seasonError.asStateFlow()
     val season: StateFlow<F1Season> = _season.asStateFlow()
 
     private val _news = MutableStateFlow(loadNews())
@@ -66,6 +78,9 @@ class F1Store private constructor(context: Context) {
         remindPractice = prefs.getBoolean("remindPractice", false),
         autoLive = prefs.getBoolean("autoLive", true),
         notificationAsked = prefs.getBoolean("notificationAsked", false),
+        theme = prefs.getString("theme", "dark") ?: "dark",
+        predictions = prefs.getBoolean("predictions", true),
+        f1LiveBar = prefs.getBoolean("f1LiveBar", false),
     )
 
     fun updateSettings(change: (F1Settings) -> F1Settings) {
@@ -75,6 +90,9 @@ class F1Store private constructor(context: Context) {
             .putBoolean("remindPractice", s.remindPractice)
             .putBoolean("autoLive", s.autoLive)
             .putBoolean("notificationAsked", s.notificationAsked)
+            .putString("theme", s.theme)
+            .putBoolean("predictions", s.predictions)
+            .putBoolean("f1LiveBar", s.f1LiveBar)
             .apply()
         _settings.value = s
     }
@@ -90,6 +108,7 @@ class F1Store private constructor(context: Context) {
                     "drivers" to cache.getString("drivers", "").orEmpty(),
                     "teams" to cache.getString("teams", "").orEmpty(),
                     "last" to cache.getString("last", "").orEmpty(),
+                    "next" to cache.getString("next", "").orEmpty(),
                 ),
                 cache.getLong("seasonAt", 0L),
             )
@@ -108,6 +127,8 @@ class F1Store private constructor(context: Context) {
             lastRace = lastRace,
             lastResults = lastResults,
             fetchedAt = at,
+            nextSeason = raw["next"]?.takeIf { it.isNotBlank() }?.let { runCatching { Ergast.parseSchedule(it) }.getOrNull() }.orEmpty()
+                .filter { it.season != races.firstOrNull()?.season },
         )
     }
 
@@ -116,7 +137,7 @@ class F1Store private constructor(context: Context) {
         val cur = _season.value
         if (!force && cur.races.isNotEmpty() && System.currentTimeMillis() - cur.fetchedAt < 10 * 60_000L) return@withLock Result.success(cur)
         runCatching {
-            val raw = withContext(Dispatchers.IO) {
+            var raw = withContext(Dispatchers.IO) {
                 coroutineScope {
                     val schedule = async { Net.get("${Ergast.BASE}/current.json") }
                     val drivers = async { runCatching { Net.get("${Ergast.BASE}/current/driverStandings.json") }.getOrDefault("") }
@@ -126,14 +147,28 @@ class F1Store private constructor(context: Context) {
                 }
             }
             val now = System.currentTimeMillis()
-            val season = build(raw, now)
+            var season = build(raw, now)
             if (season.races.isEmpty()) error("Kein Kalender gefunden")
+            // Saison vorbei → Kalender der nächsten Saison dazuholen (sobald veröffentlicht)
+            if (season.seasonOver(now)) {
+                val year = season.season.toIntOrNull()?.plus(1)
+                val next = year?.let { y -> withContext(Dispatchers.IO) { runCatching { Net.get("${Ergast.BASE}/$y.json") }.getOrNull() } }
+                if (!next.isNullOrBlank()) { raw = raw + ("next" to next); season = build(raw, now) }
+            }
             cache.edit().apply {
                 raw.forEach { (k, v) -> if (v.isNotBlank()) putString(k, v) }
                 putLong("seasonAt", now)
             }.apply()
             _season.value = season
+            _seasonError.value = null
             season
+        }.onFailure { e ->
+            _seasonError.value = when {
+                e is java.net.UnknownHostException -> "Kein Internet"
+                e is java.net.SocketTimeoutException -> "Server antwortet nicht"
+                e.message?.contains("HTTP") == true -> "Server-Fehler (${e.message})"
+                else -> e.message ?: "Unbekannter Fehler"
+            }
         }
     }
 
@@ -183,7 +218,7 @@ class F1Store private constructor(context: Context) {
             // Bekannte Artikel behalten ihr erstes Datum (manche Feeds haben keins)
             val seen = _news.value.associate { it.link to it.publishedAt }
             val merged = items.distinctBy { it.link }.map { n -> seen[n.link]?.let { n.copy(publishedAt = minOf(it, n.publishedAt)) } ?: n }
-                .sortedByDescending { it.publishedAt }.take(80)
+                .sortedByDescending { it.publishedAt }.take(160)
             val arr = JSONArray()
             merged.forEach {
                 arr.put(JSONObject().put("t", it.title).put("l", it.link).put("s", it.summary).put("src", it.source).put("at", it.publishedAt).put("img", it.image ?: "").put("d", it.dated))

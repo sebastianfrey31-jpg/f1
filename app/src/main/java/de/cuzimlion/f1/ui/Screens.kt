@@ -43,6 +43,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -102,6 +103,10 @@ fun HomeScreen() {
     val now = rememberNow()
     val race = season.nextRace(now)
     val running = season.runningSession(now)
+    // Ohne Kalender: alle 20 Sekunden still neu versuchen
+    LaunchedEffect(season.races.isEmpty()) {
+        while (store.season.value.races.isEmpty()) { kotlinx.coroutines.delay(20_000); store.refreshSeason(force = true) }
+    }
 
     PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
         refreshing = true
@@ -121,22 +126,35 @@ fun HomeScreen() {
                 )
             }
             if (season.races.isEmpty()) {
-                item { EmptyCard("Kalender wird geladen … Zieh nach unten, falls nichts kommt.") }
+                item {
+                    val err by store.seasonError.collectAsState()
+                    AppCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(if (err == null) "F1-Kalender wird geladen …" else "F1-Daten konnten nicht geladen werden", fontWeight = FontWeight.Bold)
+                            Text(err?.let { "$it – die App versucht es automatisch weiter." } ?: "Einen Moment …", color = Gray.textMuted, style = MaterialTheme.typography.bodySmall)
+                            if (err != null) OutlinedButton(onClick = { scope.launch { store.refreshSeason(force = true) } }) { Text("Jetzt erneut versuchen") }
+                        }
+                    }
+                }
             }
+            if (season.seasonOver(now) && season.drivers.isNotEmpty()) item { SeasonOverCard(season) }
             if (running != null) {
                 item {
+                    val live by de.cuzimlion.f1.data.LiveHub.view.collectAsState()
+                    val done = live?.isFinished == true && live?.drivers?.isNotEmpty() == true
                     val shape = RoundedCornerShape(20.dp)
                     Row(
-                        Modifier.fillMaxWidth().glow(LiveRed, shape, strength = 0.6f).background(Color(0xFF3A1416), shape)
+                        Modifier.fillMaxWidth().glow(LiveRed, shape, strength = 0.6f).background(Gray.liveBg, shape)
                             .clickable { nav.tab = Tab.LIVE }.padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(10.dp).background(LiveRed, CircleShape))
+                        if (done) Text("🏁") else Box(Modifier.size(10.dp).background(LiveRed, CircleShape))
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                            Text("Jetzt: ${running.second.name}", style = MaterialTheme.typography.titleMedium)
-                            Text(running.first.name, style = MaterialTheme.typography.bodySmall, color = Gray.textMuted)
+                            Text(if (done) live!!.statusLabel else "Jetzt: ${running.second.name}", style = MaterialTheme.typography.titleMedium)
+                            Text(if (done) "${running.first.name} · Sieger: ${live!!.drivers.first().name}" else running.first.name,
+                                style = MaterialTheme.typography.bodySmall, color = Gray.textMuted)
                         }
-                        Text("Live ›", color = LiveRed, fontWeight = FontWeight.Bold)
+                        Text(if (done) "Ergebnis ›" else "Live ›", color = LiveRed, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -174,6 +192,48 @@ fun HomeScreen() {
 fun fmtPts(p: Double) = if (p % 1.0 == 0.0) p.toInt().toString() else p.toString()
 
 @Composable
+private fun SeasonOverCard(season: de.cuzimlion.f1.data.F1Season) {
+    val nav = LocalNav.current
+    val champ = season.drivers.first()
+    val team = season.teams.firstOrNull()
+    val shape = RoundedCornerShape(24.dp)
+    Column(
+        Modifier.fillMaxWidth().glow(Gray.gold, shape, strength = 0.35f).background(Gray.card, shape)
+            .clickable { nav.tab = Tab.STANDINGS }.padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SmallCaps("Saison ${season.season} beendet", color = Gray.gold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("🏆", fontSize = 30.sp)
+            Column(Modifier.padding(start = 12.dp)) {
+                Text(champ.name, style = MaterialTheme.typography.headlineSmall)
+                Text("Weltmeister · ${champ.team} · ${champ.points} Punkte · ${champ.wins} Siege", style = MaterialTheme.typography.bodySmall, color = Gray.textMuted)
+            }
+        }
+        if (team != null) Text("Konstrukteurs-Weltmeister: ${team.name} (${team.points} P)", style = MaterialTheme.typography.bodySmall, color = Gray.textSoft)
+        Text(
+            season.nextSeason.firstOrNull()?.let { "Saison ${it.season} startet am ${Fmt.date(it.start)} – ${it.name}" }
+                ?: "Der Kalender der nächsten Saison ist noch nicht veröffentlicht.",
+            style = MaterialTheme.typography.bodySmall, color = Gray.textFaint,
+        )
+    }
+}
+
+/** Grobe Siegchancen fürs nächste Rennen aus Punkten pro Rennen, Siegen und dem letzten Ergebnis. */
+fun f1Favorites(season: de.cuzimlion.f1.data.F1Season, race: Race): List<Pair<de.cuzimlion.f1.data.DriverStanding, Double>> {
+    if (season.drivers.isEmpty() || race.season != season.season) return emptyList()
+    val done = season.races.count { it.raceTime + 3 * 3_600_000L < System.currentTimeMillis() }.coerceAtLeast(1)
+    val lastPos = season.lastResults.associate { it.code to (it.position.toIntOrNull() ?: 20) }
+    val w = season.drivers.take(12).map { d ->
+        val ppr = (d.points.toDoubleOrNull() ?: 0.0) / done
+        val form = lastPos[d.code]?.let { 1.0 + (10 - it.coerceAtMost(10)) * 0.04 } ?: 1.0
+        d to Math.pow(ppr.coerceAtLeast(0.1), 2.6) * (1 + 0.12 * d.wins) * form
+    }
+    val sum = w.sumOf { it.second }.takeIf { it > 0 } ?: return emptyList()
+    return w.map { it.first to it.second / sum }.sortedByDescending { it.second }.take(3)
+}
+
+@Composable
 private fun NextRaceCard(race: Race, now: Long) {
     val nav = LocalNav.current
     val next = race.sessions.firstOrNull { it.end > now }
@@ -192,6 +252,14 @@ private fun NextRaceCard(race: Race, now: Long) {
                 Text(race.name, style = MaterialTheme.typography.headlineSmall)
                 Text(listOf(race.circuit, race.locality).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = Gray.textMuted)
             }
+        }
+        if (predictionsOn()) {
+            val season by F1Store.get(LocalContext.current).season.collectAsState()
+            val fav = remember(season.fetchedAt, race.round) { f1Favorites(season, race) }
+            if (fav.isNotEmpty()) Text(
+                "Favoriten: " + fav.joinToString(" · ") { (d, p) -> "${d.code.ifBlank { d.name.substringAfterLast(' ') }} ${(p * 100).toInt()} %" },
+                style = MaterialTheme.typography.labelMedium, color = Gray.textFaint,
+            )
         }
         if (next != null) {
             val live = now >= next.time
@@ -281,14 +349,18 @@ fun CalendarScreen() {
     val now = rememberNow(30_000)
     val next = season.nextRace(now)
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    LaunchedEffect(season.races.size) {
-        val i = season.races.indexOf(season.nextRace())
+    LaunchedEffect(season.races.size, season.nextSeason.size) {
+        val n = season.nextRace()
+        val i = season.races.indexOf(n).let { if (it >= 0) it else season.nextSeason.indexOf(n).let { j -> if (j >= 0) season.races.size + 1 + j else -1 } }
         if (i > 1) listState.scrollToItem(i) // etwas Luft über dem nächsten Rennen (Index + Kopfzeile − 1)
     }
     LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = listPadding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { ScreenHeader("Kalender", subtitle = "Saison ${season.season} · Zeiten in deiner Zeitzone") }
         if (season.races.isEmpty()) item { EmptyCard("Noch kein Kalender geladen.") }
-        items(season.races, key = { it.round }) { r ->
+        val list: List<Any> = season.races + (if (season.nextSeason.isNotEmpty()) listOf("Saison ${season.nextSeason.first().season}") + season.nextSeason else emptyList())
+        items(list, key = { if (it is Race) "${it.season}-${it.round}" else it.toString() }) { item ->
+            if (item is String) { SmallCaps(item, Modifier.padding(start = 8.dp, top = 12.dp), color = F1Red); return@items }
+            val r = item as Race
             val done = r.raceTime + 3 * 3_600_000L < now
             val isNext = r == next
             val shape = RoundedCornerShape(18.dp)
@@ -329,7 +401,7 @@ fun RaceScreen(seasonYear: String, round: Int) {
     val store = remember { F1Store.get(context) }
     val nav = LocalNav.current
     val season by store.season.collectAsState()
-    val race = season.races.firstOrNull { it.season == seasonYear && it.round == round }
+    val race = season.allRaces.firstOrNull { it.season == seasonYear && it.round == round }
         ?: season.lastRace?.takeIf { it.round == round }
     var results by remember { mutableStateOf<RaceResults?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -347,7 +419,7 @@ fun RaceScreen(seasonYear: String, round: Int) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
-                IconButton(onClick = { nav.race = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Zurück") }
+                IconButton(onClick = { nav.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Zurück") }
                 Column(Modifier.weight(1f)) {
                     Text(race?.name ?: "Runde $round", style = MaterialTheme.typography.headlineSmall)
                     if (race != null) Text("Runde $round · ${race.circuit}", style = MaterialTheme.typography.bodySmall, color = Gray.textFaint)
@@ -501,8 +573,8 @@ fun NewsScreen() {
                 ScreenHeader("News", subtitle = "formel1.de und Formula1.com")
                 Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = source == null, onClick = { source = null }, label = { Text("Alle") })
-                    de.cuzimlion.f1.data.News.sources.forEach { s ->
-                        FilterChip(selected = source == s.name, onClick = { source = s.name }, label = { Text(s.name) })
+                    de.cuzimlion.f1.data.News.sources.forEach { src ->
+                        FilterChip(selected = source == src.name, onClick = { source = src.name }, label = { Text(src.name) })
                     }
                 }
             }
@@ -512,7 +584,8 @@ fun NewsScreen() {
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(n.link)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(if (n.dated) "${n.source} · ${Fmt.ago(n.publishedAt, now)}" else n.source, style = MaterialTheme.typography.labelSmall, color = F1Red)
+                        Text(if (n.dated) "${n.source} · ${Fmt.ago(n.publishedAt, now)}" else n.source, style = MaterialTheme.typography.labelSmall,
+                            color = F1Red)
                         Text(n.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         if (n.summary.isNotBlank()) Text(n.summary, style = MaterialTheme.typography.bodySmall, color = Gray.textMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
@@ -552,7 +625,7 @@ fun SettingsScreen() {
         }
         if (!notifyOk) {
             item {
-                AppCard(Modifier.fillMaxWidth(), color = Color(0xFF3A1416)) {
+                AppCard(Modifier.fillMaxWidth(), color = Gray.liveBg) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Benachrichtigungen sind aus", fontWeight = FontWeight.Bold)
                         Text("Ohne sie gibt es keine Erinnerungen und keinen Live-Ticker in der Leiste.", style = MaterialTheme.typography.bodySmall, color = Gray.textMuted)
@@ -593,6 +666,14 @@ fun SettingsScreen() {
                         }
                         Switch(checked = s.autoLive, onCheckedChange = { v -> update { it.copy(autoLive = v) } })
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("F1-Live oben in der Leiste")
+                            Text(if (s.f1LiveBar) "Positionen bleiben in der Benachrichtigung sichtbar" else "Aus: keine Live-Benachrichtigung, Widget und App bleiben trotzdem live",
+                                style = MaterialTheme.typography.bodySmall, color = Gray.textFaint)
+                        }
+                        Switch(checked = s.f1LiveBar, onCheckedChange = { v -> update { it.copy(f1LiveBar = v) } })
+                    }
                     if (!exactOk) {
                         Text("Für pünktliche Erinnerungen braucht die App „Wecker & Erinnerungen“.", style = MaterialTheme.typography.bodySmall, color = Gray.gold)
                         OutlinedButton(onClick = {
@@ -607,10 +688,35 @@ fun SettingsScreen() {
         }
         item {
             AppCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Favoriten", fontWeight = FontWeight.Bold)
+                            Text("Siegchancen fürs nächste Rennen (aus Punkten, Siegen und letztem Ergebnis)", style = MaterialTheme.typography.bodySmall, color = Gray.textFaint)
+                        }
+                        Switch(checked = s.predictions, onCheckedChange = { v -> update { it.copy(predictions = v) } })
+                    }
+                }
+            }
+        }
+        item {
+            AppCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Design", fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("dark" to "Dunkel", "light" to "Hell", "system" to "Wie Handy").forEach { (k, l) ->
+                            FilterChip(selected = s.theme == k, onClick = { update { it.copy(theme = k) } }, label = { Text(l) })
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            AppCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Datenquellen", fontWeight = FontWeight.Bold)
                     Text(
-                        "Kalender, Ergebnisse, WM: Jolpica-F1 (frei)\nLive: offizielles F1 Live Timing (öffentliche Daten)\nNews: formel1.de, Formula1.com\n\nInoffizielle App, nicht mit der Formel 1 verbunden.",
+                        "Kalender, Ergebnisse, WM: Jolpica-F1 (frei)\nLive: offizielles F1 Live Timing (öffentliche Daten)\nNews: formel1.de, Formula1.com\n\nInoffizielle App, nicht mit der Formel 1.",
                         style = MaterialTheme.typography.bodySmall, color = Gray.textMuted,
                     )
                 }
@@ -623,4 +729,11 @@ fun toast(context: android.content.Context, text: String) {
     android.os.Handler(android.os.Looper.getMainLooper()).post {
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
     }
+}
+
+@Composable
+fun predictionsOn(): Boolean {
+    val context = LocalContext.current
+    val st by remember { F1Store.get(context) }.settings.collectAsState()
+    return st.predictions
 }

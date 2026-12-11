@@ -11,11 +11,12 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "de.cuzimlion.f1"
+        // Eigene Kennung, damit die F1-App neben „F1 & Fußball“ installiert sein kann
+        applicationId = "de.cuzimlion.formel1"
         minSdk = 26
         targetSdk = 35
         versionCode = buildNumber
-        versionName = "1.0.$buildNumber"
+        versionName = "3.0.$buildNumber"
     }
 
     // Schlüssel kommt aus den GitHub-Secrets (steht nicht im Repo)

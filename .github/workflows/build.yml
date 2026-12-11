@@ -28,9 +28,10 @@ jobs:
           F1_KEY: ${{ secrets.F1_KEY }}
         run: |
           if [ -z "$F1_KEY" ]; then
-            echo "::error::Secret F1_KEY fehlt (Settings → Secrets and variables → Actions)."
-            exit 1
+            echo "::warning::Secret F1_KEY fehlt (Settings → Secrets and variables → Actions) – ohne Schlüssel kein Release."
+            exit 0
           fi
+          echo "HAS_KEY=true" >> "$GITHUB_ENV"
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in app/signing.enc -out "$RUNNER_TEMP/f1.keystore" -pass env:F1_KEY
           echo "F1_KEYSTORE_FILE=$RUNNER_TEMP/f1.keystore" >> "$GITHUB_ENV"
 
@@ -43,6 +44,15 @@ jobs:
           set -o pipefail
           gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
+      - name: Bilder zur Kontrolle hochladen
+        if: always()
+        run: |
+          [ -d app/build/screens ] || exit 0
+          cd app/build/screens
+          git init -q -b screens && git add -A
+          git -c user.name=ci -c user.email=ci@local commit -qm "Bilder ${{ github.run_number }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" screens
+
       - name: Fehler anzeigen
         if: failure()
         run: |
@@ -52,11 +62,12 @@ jobs:
           done || true
 
       - name: Release veröffentlichen
+        if: env.HAS_KEY == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/release/app-release.apk F1.apk
-          printf '%s\n' "**F1-App** – Countdown, Kalender, Ergebnisse, WM-Stand, Live-Timing, News und Widget." "" "Auf dem Handy **F1.apk** antippen und installieren." > notes.md
-          gh release create "v1.0.${{ github.run_number }}" F1.apk --title "F1 1.0.${{ github.run_number }}" --notes-file notes.md --latest
+          printf '%s\n' "**F1-App** – Countdown, Kalender, Ergebnisse, WM-Stand, Live-Timing mit Zielflagge, Favoriten, News und Widget." "" "Auf dem Handy **F1.apk** antippen und installieren. Läuft neben der F1-&-Fußball-App." > notes.md
+          gh release create "v3.0.${{ github.run_number }}" F1.apk --title "F1 3.0.${{ github.run_number }}" --notes-file notes.md --latest
           # nur die letzten 3 Versionen behalten
           gh release list --limit 50 --json tagName -q '.[3:][].tagName' | while read -r t; do gh release delete "$t" --yes --cleanup-tag || true; done
